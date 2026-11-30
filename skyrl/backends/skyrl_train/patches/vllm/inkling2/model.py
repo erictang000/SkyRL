@@ -186,10 +186,11 @@ class Inkling2MXFP8Experts(inkling2_moe.Inkling2Experts):
 
     Each expert's BF16 ``[N, K]`` weight is quantized with ``mx_cast_to_fp8`` (1x32 blocks along
     ``K``, E8M0 scales; the cast the MXFP8 weight-sync wire uses), then written into its slot in
-    the branch's layout: rows shuffled in blocks of 32, scales row-shuffled and R128c4-swizzled.
-    Both rearrangements act within one expert, so a single expert can be loaded on its own, in
-    place (the kernels hold the parameters' addresses). The ``*_weight_scale`` parameters are
-    derived, never loaded.
+    the branch's layout: on SM100, rows shuffled in blocks of 32 and scales row-shuffled and
+    R128c4-swizzled; on non-SM100 (e.g. SM120/SM121), unshuffled codes and scales, matching
+    ``Inkling2Experts._load_weight`` / ``_load_block_scales``. Both rearrangements act within one
+    expert, so a single expert can be loaded on its own, in place (the kernels hold the
+    parameters' addresses). The ``*_weight_scale`` parameters are derived, never loaded.
     """
 
     def __init__(self, config) -> None:
@@ -239,8 +240,15 @@ class Inkling2MXFP8Experts(inkling2_moe.Inkling2Experts):
         assert weight.shape == param.shape[1:], f"{name}: {tuple(weight.shape)} != {tuple(param.shape[1:])}"
         weight = weight.to(device=param.device, dtype=torch.bfloat16)
         codes, scales = mx_cast_to_fp8(weight)
-        param.data[index].copy_(shuffle_rows(codes))
-        scale.data[index].copy_(swizzle_block_scales(shuffle_rows(scales)))
+        # Only SM100 TRT-LLM-gen kernels expect shuffled rows and R128c4-swizzled scales;
+        # SM120/SM121 (moe_sm120) and non-SM100 paths expect unshuffled MXFP8 tensors.
+        # Default to True for older vLLM builds that do not define ``self.sm100``.
+        if getattr(self, "sm100", True):
+            param.data[index].copy_(shuffle_rows(codes))
+            scale.data[index].copy_(swizzle_block_scales(shuffle_rows(scales)))
+        else:
+            param.data[index].copy_(codes)
+            scale.data[index].copy_(scales)
 
 
 class _RolloutMoE(inkling2_moe.Inkling2MoE):
