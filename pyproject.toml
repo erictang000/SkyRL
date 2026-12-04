@@ -19,7 +19,7 @@ dependencies = [
     # Floor tracks the transformers pin below: transformers 5.16.1 requires
     # tokenizers>=0.23.1.
     "tokenizers>=0.23.1",
-    "transformers>=5.6.1,<=5.16.1",
+    "transformers>=5.6.1,<=5.26.0",
     "typer>=0.17.4",
     # Exact pin: peft 0.19.x turned a string `target_modules` such as "all-linear"
     # into a character set on MoE models (fixed by 0.21.0). Megatron-Bridge
@@ -121,7 +121,9 @@ skyrl-train = [
 
 fsdp = [
     "skyrl[skyrl-train]",
-    "vllm==0.33.0; sys_platform == 'linux'",
+    # x86_64: vLLM nightly with Qwen4 (see [tool.uv.sources]); no aarch64 wheel exists for that commit.
+    "vllm==0.35.0rc1.dev198+g67664d0bf; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "vllm==0.33.0; sys_platform == 'linux' and platform_machine != 'x86_64'",
     "vllm-router; sys_platform == 'linux'",
     # The `nixl` shim provides that namespace and dispatches on `torch.version.cuda`,
     # so with a cu13 torch it loads `nixl_cu13`. `nixl-cu13` ships the `nixl_cu13`
@@ -137,17 +139,17 @@ fsdp = [
     "causal-conv1d==1.7.0; sys_platform == 'linux'",
     "flash-attn==2.8.3.post1; sys_platform == 'linux'",
     "torch==2.14.0; sys_platform == 'linux'",
-    "flashinfer-python==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm100a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm103a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm120f==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm80==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm89==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm90a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm110a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm121a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-cubin==0.7.2.post1; sys_platform == 'linux'",
+    "flashinfer-python==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm100a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm103a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm120f==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm80==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm89==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm90a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm110a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm121a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
     "torchvision; sys_platform == 'linux'",
 ]
 
@@ -180,7 +182,9 @@ megatron = [
     # (imported lazily as `flash_mla.flash_mla_sparse_fwd`). Not on PyPI: our own build of the
     # `nv_dev` branch (x86_64 and aarch64), see [tool.uv.sources].
     "flash-mla==1.0.0+cu.13.0.torch.2.14.b7643bd; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-    "vllm==0.33.0; sys_platform == 'linux'",
+    # x86_64: vLLM nightly with Qwen4 (see [tool.uv.sources]); no aarch64 wheel exists for that commit.
+    "vllm==0.35.0rc1.dev198+g67664d0bf; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "vllm==0.33.0; sys_platform == 'linux' and platform_machine != 'x86_64'",
     "vllm-router; sys_platform == 'linux'",
     # The `nixl` shim provides that namespace and dispatches on `torch.version.cuda`,
     # so with a cu13 torch it loads `nixl_cu13`. `nixl-cu13` ships the `nixl_cu13`
@@ -191,21 +195,21 @@ megatron = [
     # vLLM does not declare nixl, so the floor lives here.
     "nixl>=1.5.0; sys_platform == 'linux'",
     "torch==2.14.0; sys_platform == 'linux'",
-    "flashinfer-python==0.7.2.post1; sys_platform == 'linux'",
+    "flashinfer-python==0.7.6; sys_platform == 'linux'",
     "torchvision; sys_platform == 'linux'",
     "megatron-bridge; sys_platform == 'linux'",
     "megatron-core; sys_platform == 'linux'",
     "nvidia-resiliency-ext; sys_platform == 'linux'",
-    "flashinfer-jit-cache==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm100a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm103a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm120f==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm80==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm89==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm90a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm110a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm121a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-cubin==0.7.2.post1; sys_platform == 'linux'",
+    "flashinfer-jit-cache==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm100a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm103a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm120f==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm80==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm89==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm90a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm110a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm121a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
     "nvidia-modelopt; sys_platform == 'linux'",
     "fast-hadamard-transform; sys_platform == 'linux'",
 ]
@@ -302,6 +306,8 @@ skyrl_deepseek_v41 = "skyrl.backends.skyrl_train.patches.vllm.patch_deepseek_v41
 skyrl_kimi_k25_lora = "skyrl.backends.skyrl_train.patches.vllm_kimi_k25_lora:vllm_general_plugin"
 # Serves Beam with vLLM's BeamForCausalLM plus SupportsLoRA (vLLM 0.33's class has no LoRA support).
 skyrl_beam_lora = "skyrl.backends.skyrl_train.patches.vllm.patch_beam_lora:vllm_general_plugin"
+# Serves Qwen4 (qwen4_moe) with vLLM's Qwen4Exp classes; vLLM only registers the Qwen4Exp architecture names.
+skyrl_qwen4_moe = "skyrl.backends.skyrl_train.patches.vllm.patch_qwen4_moe:vllm_general_plugin"
 
 [tool.uv]
 # Resolve only the Linux architectures covered by the CUDA wheels, plus the
@@ -335,13 +341,14 @@ no-build-isolation-package = [
 # unpinned dependencies.
 override-dependencies = [
     "transformer-engine[pytorch]==2.19.0; sys_platform == 'linux'",
-    "transformers>=5.6.1,<=5.16.1; sys_platform == 'linux'",
+    # vLLM 0.35.0rc1.dev198 caps transformers <5.26.0, but Qwen4 (qwen4_moe) first ships in 5.26.0.
+    "transformers>=5.6.1,<=5.26.0; sys_platform == 'linux'",
     "megatron-core>=0.16.0; sys_platform == 'linux'",
     "ml_dtypes>=0.5.0; sys_platform == 'linux'",
     # `nixl` hard-depends on both nixl-cu12 and nixl-cu13; drop the cu12 variant
     # so it doesn't pull a second, unused CUDA runtime in alongside the cu13 one.
     "nixl-cu12; sys_platform == 'never'",
-    # vLLM 0.33.0 pins flashinfer-python==0.7.2.post1, while Megatron-Bridge pins
+    # vLLM 0.35.0rc1.dev198 pins flashinfer-python==0.7.6, while Megatron-Bridge pins
     # flashinfer-python/flashinfer-cubin==0.6.18.post1, so the flashinfer packages
     # are held here. flashinfer hard-errors when an installed cubin's version
     # differs from its own, so python, cubin and jit-cache must move together.
@@ -358,11 +365,11 @@ override-dependencies = [
     # additionally needs sm110a and sm121a, which have no x86_64 wheels. uv applies
     # one wheel's metadata to every platform, so those two are scoped to aarch64
     # here or x86_64 fails to resolve.
-    "flashinfer-python==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm110a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm121a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-cubin==0.7.2.post1; sys_platform == 'linux'",
+    "flashinfer-python==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm110a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm121a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
     # mamba-ssm 2.3.2.post1 pins tilelang==0.1.8 and apache-tvm-ffi<=0.1.9, while
     # vLLM 0.33.0 pins tilelang==0.1.12 and apache-tvm-ffi==0.1.11. Both are
     # overridden here; these two MUST be bumped together.
@@ -541,6 +548,9 @@ megatron-bridge = {git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge", rev =
 # fixes) are carried in skyrl/backends/skyrl_train/patches/megatron/. When bumping either pin,
 # follow skyrl/backends/skyrl_train/patches/megatron/README.md to retire whatever has landed.
 megatron-core = {git = "https://github.com/NVIDIA/Megatron-LM", rev = "ed9c2c8c1cf4a5438922ae8d215181e7c8b9e0fe", marker = "sys_platform == 'linux'"}
+# vLLM nightly at vllm-project/vllm@67664d0b (merge of #71737, the Qwen4-35B-A3B recipe) for Qwen4
+# (qwen4_moe) support. x86_64 only: no aarch64 wheel was published for this commit.
+vllm = { url = "https://wheels.vllm.ai/67664d0bfc43b25ecfbd446447b65b00a7998f42/vllm-0.35.0rc1.dev198%2Bg67664d0bf-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
 # NOTE (sumanthrh): This custom wheel of vllm-router includes a fix for /chat/completions endpoint: https://github.com/vllm-project/router/pull/162  on top of 0.1.14 as well as a new `sticky_least_loaded` policy: https://github.com/SumanthRH/router/tree/session-aware-lb
 vllm-router = [
     { url = "https://github.com/SumanthRH/router/releases/download/0.1.14.post1/vllm_router-0.1.14.post1-cp38-abi3-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
