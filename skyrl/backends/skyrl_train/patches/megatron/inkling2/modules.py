@@ -55,20 +55,22 @@ from torch import Tensor, nn
 ATTN_RES_EPS = 1e-6
 L2_CLIP_EPS = 1e-6
 FLEX_BLOCK = 128
-# Past this length the padded length grows in steps of FLEX_BUCKET instead of FLEX_BLOCK, which bounds
-# the number of compiled shapes (each one compiles separately: dynamic=False).
+# Past this length the padded length grows in steps of FLEX_BUCKET instead of FLEX_BLOCK.
 FLEX_BUCKET = 1024
-# FlexAttention compiles once per (padded length, window, grad mode): <= 8 lengths up to FLEX_BUCKET, then
-# one per FLEX_BUCKET, for local and global layers. Past torch.compile's recompile limit (8 by default) it
-# falls back to eager, which materializes the [s, s] scores per head and runs out of memory on long
-# sequences (flex_core_attention re-asserts the limit before each call).
+# FlexAttention is compiled with automatic dynamic shapes: the first length compiles static, the next one
+# recompiles with the sequence length symbolic, and that graph serves every later length (a handful of graphs in
+# all: window / global, grad mode). Compiled per length (dynamic=False) it recompiled for every new padded length,
+# ~6 s each, and an RL batch of lengths up to 256k (~256 buckets x local / global x grad mode) ran past
+# torch.compile's recompile limit, after which it silently falls back to eager, which materializes the [s, s]
+# scores per head and runs out of memory. The limit is still raised (flex_core_attention re-asserts it before each
+# call) as a backstop.
 FLEX_RECOMPILE_LIMIT = 256
 
 try:
     import torch._dynamo
-    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    from torch.nn.attention.flex_attention import flex_attention
 
-    _compiled_flex_attention = torch.compile(flex_attention, dynamic=False)
+    _compiled_flex_attention = torch.compile(flex_attention)
     torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, FLEX_RECOMPILE_LIMIT)
     HAVE_FLEX = True
 except ImportError:  # pragma: no cover
@@ -205,11 +207,7 @@ class SequenceLayout:
         """FlexAttention mask over ``flex_len`` tokens: causal, same sequence, and
         ``q - kv < window`` when set. The padding is a sequence of its own."""
         if window not in self._block_masks:
-            device = self.positions.device
-            seq = torch.zeros(self.flex_len, dtype=torch.long, device=device)
-            if self.seq_ids is not None:
-                seq[: self.s] = self.seq_ids.view(-1)
-            seq[self.s :] = -1
+            seq = self._flex_seq_ids()
 
             def mask_mod(b, h, q_idx, kv_idx):
                 keep = (q_idx >= kv_idx) & (seq[q_idx] == seq[kv_idx])
@@ -217,10 +215,58 @@ class SequenceLayout:
                     keep = keep & (q_idx - kv_idx < window)
                 return keep
 
-            self._block_masks[window] = create_block_mask(
-                mask_mod, B=None, H=None, Q_LEN=self.flex_len, KV_LEN=self.flex_len, device=device
-            )
+            self._block_masks[window] = packed_causal_block_mask(seq, window, mask_mod)
         return self._block_masks[window]
+
+    def _flex_seq_ids(self) -> Tensor:
+        """Sequence id of each of the ``flex_len`` tokens, non-decreasing: the padding (past ``s``, and past the
+        last boundary of packed input) is the sequence after the last one."""
+        seq = torch.zeros(self.flex_len, dtype=torch.long, device=self.positions.device)
+        if self.seq_ids is not None:
+            seq[: self.s] = self.seq_ids.view(-1)
+        seq[self.s :] = seq[: self.s].max() + 1 if self.s else 0
+        return seq
+
+
+def packed_causal_block_mask(seq: Tensor, window: Optional[int], mask_mod, block: int = FLEX_BLOCK):
+    """The FlexAttention ``BlockMask`` of ``mask_mod`` (causal, same sequence, ``q - kv < window`` when set) over
+    ``len(seq)`` tokens with non-decreasing sequence ids ``seq``, built from per-block bounds.
+
+    ``create_block_mask`` evaluates ``mask_mod`` on every (q, kv) pair first: a ``[s, s]`` mask plus the gathered
+    sequence ids, ~40 GiB at 64k tokens and an OOM past that. The bounds need ``[s / block, s / block]``: a block pair
+    is partial when some of its pairs pass, full when all do (so the kernel skips ``mask_mod``).
+    """
+    from torch.nn.attention.flex_attention import BlockMask
+
+    n = seq.numel()
+    if n % block:
+        raise ValueError(f"FlexAttention length {n} is not a multiple of the block size {block}.")
+    nb = n // block
+    blocks = seq.view(nb, block)
+    lo, hi = blocks[:, 0], blocks[:, -1]  # sequence-id range of each block (ids are non-decreasing)
+    idx = torch.arange(nb, device=seq.device)
+    qi, kj = idx[:, None], idx[None, :]
+    # Some (q, kv) pair passes: causal (kv block not after the q block), sequence ranges overlap, and the closest
+    # pair (first q row, last kv row) within the window.
+    any_keep = (kj <= qi) & (lo[:, None] <= hi[None, :]) & (lo[None, :] <= hi[:, None])
+    # Every pair passes: kv block strictly before the q block, one sequence across both, farthest pair in window.
+    full = (kj < qi) & (lo[:, None] == hi[:, None]) & (lo[None, :] == hi[None, :]) & (lo[:, None] == lo[None, :])
+    if window is not None:
+        any_keep &= (qi - kj - 1) * block + 1 < window
+        full &= (qi - kj + 1) * block - 1 < window
+    partial = any_keep & ~full
+
+    def to_kv_blocks(m: Tensor):
+        # Kept kv blocks of each q block first (the kernel reads the first ``num`` indices), in index order.
+        num = m.sum(-1, dtype=torch.int32)
+        order = torch.argsort((~m).to(torch.int8), dim=-1, stable=True).to(torch.int32)
+        return num[None, None], order[None, None]
+
+    kv_num, kv_idx = to_kv_blocks(partial)
+    full_num, full_idx = to_kv_blocks(full)
+    return BlockMask.from_kv_blocks(
+        kv_num, kv_idx, full_num, full_idx, BLOCK_SIZE=block, mask_mod=mask_mod, seq_lengths=(n, n)
+    )
 
 
 def get_layout(
@@ -972,10 +1018,10 @@ class Inkling2LoopBlockMixin:
 
     def _loop_queries(self, layer_idx: int) -> Tensor:
         """``[4, H]``: the attn, k, v, mlp message queries of core layer ``layer_idx`` (:data:`LOOP_MODULES`)."""
-        l = layer_idx - self.config.loop_core_start
+        core_idx = layer_idx - self.config.loop_core_start
         q = self.loop_queries.middle_cycle_cross_pass_queries
         kv = self.loop_queries.middle_cycle_cross_pass_kv_queries
-        return torch.stack([q[2 * l], kv[2 * l], kv[2 * l + 1], q[2 * l + 1]])
+        return torch.stack([q[2 * core_idx], kv[2 * core_idx], kv[2 * core_idx + 1], q[2 * core_idx + 1]])
 
     def forward(
         self,
@@ -1006,7 +1052,6 @@ class Inkling2LoopBlockMixin:
         hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 
         core = loop_core(cfg)
-        H = cfg.hidden_size
         checkpointing = cfg.recompute_granularity == "full" and self.training
 
         def run(layer_idx: int, pass_idx: int):
