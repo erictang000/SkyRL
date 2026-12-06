@@ -1,7 +1,8 @@
-"""Final logit softcap in the fused LM-head log-prob / entropy op (CPU, one gloo rank).
+"""Final logit softcap and padded-vocabulary mask in the fused LM-head log-prob / entropy op (CPU, one gloo rank).
 
-The fused path bypasses the output layer, so for a softcapped model (Beam) it applies
-``softcap * tanh(logits / softcap)`` and then the temperature itself. Checked against plain
+The fused path bypasses the output layer, so for a softcapped model (Beam, Inkling2) it applies
+``softcap * tanh(logits / softcap)`` and then the temperature itself, and for an output layer that masks its
+padded vocabulary (Inkling2: ids ``>= unpadded_vocab_size``) it masks the same columns. Checked against plain
 autograd on materialized logits: log-probs, entropy, and the gradients of both.
 
 Run with:
@@ -79,11 +80,15 @@ def _inputs(seed=0):
     return hidden, weight, target
 
 
-def _reference(hidden, weight, target, softcap, temperature):
+def _reference(hidden, weight, target, softcap, temperature, valid_vocab_width=None):
     logits = hidden @ weight.t()
     if softcap is not None:
         logits = softcap * torch.tanh(logits / softcap)
-    log_probs = torch.log_softmax(logits / temperature, dim=-1)
+    logits = logits / temperature
+    if valid_vocab_width is not None:
+        # As Inkling2's output layer: masked columns get a finite -1e30 logit.
+        logits = logits.masked_fill(torch.arange(V) >= valid_vocab_width, -1e30)
+    log_probs = torch.log_softmax(logits, dim=-1)
     entropy = -(log_probs.exp() * log_probs).sum(-1)
     return log_probs.gather(-1, target.unsqueeze(-1)).squeeze(-1), entropy
 
@@ -92,17 +97,23 @@ def _reference(hidden, weight, target, softcap, temperature):
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
 @pytest.mark.parametrize("chunk_size", [3, S])
 @pytest.mark.parametrize("with_entropy_grad", [False, True])
-def test_fused_logprob_matches_autograd(tp_group, softcap, temperature, chunk_size, with_entropy_grad):
+@pytest.mark.parametrize("valid_vocab_width", [None, V - 3])
+def test_fused_logprob_matches_autograd(
+    tp_group, softcap, temperature, chunk_size, with_entropy_grad, valid_vocab_width
+):
     from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
         FusedLinearChunkedDistributedLogprob,
     )
 
     hidden, weight, target = _inputs()
+    if valid_vocab_width is not None:
+        # Real targets never index the padded vocabulary.
+        target = target % valid_vocab_width
     seed = torch.linspace(0.5, 1.5, steps=B * S, dtype=torch.float32).reshape(B, S)
     entropy_seed = torch.linspace(-1.0, 1.0, steps=B * S, dtype=torch.float32).reshape(B, S)
 
     h_ref, w_ref = hidden.clone().requires_grad_(True), weight.clone().requires_grad_(True)
-    ref_lp, ref_entropy = _reference(h_ref, w_ref, target, softcap, temperature)
+    ref_lp, ref_entropy = _reference(h_ref, w_ref, target, softcap, temperature, valid_vocab_width)
     ref_loss = (ref_lp * seed).sum() + ((ref_entropy * entropy_seed).sum() if with_entropy_grad else 0.0)
     ref_loss.backward()
 
@@ -110,7 +121,19 @@ def test_fused_logprob_matches_autograd(tp_group, softcap, temperature, chunk_si
     # Without a softcap, callers fold the temperature into the weight (from_parallel_hidden_to_logprobs).
     w_in = w if softcap is not None else w / temperature
     lp, entropy = FusedLinearChunkedDistributedLogprob.apply(
-        h, w_in, target, 0, V, chunk_size, tp_group, False, True, with_entropy_grad, softcap, temperature
+        h,
+        w_in,
+        target,
+        0,
+        V,
+        chunk_size,
+        tp_group,
+        False,
+        True,
+        with_entropy_grad,
+        softcap,
+        temperature,
+        valid_vocab_width,
     )
     loss = (lp * seed).sum() + ((entropy * entropy_seed).sum() if with_entropy_grad else 0.0)
     loss.backward()
@@ -134,7 +157,7 @@ def test_triton_backends_fall_back_to_torch_with_softcap(tp_group, backend):
     if backend == "triton_block_sparse":
         active_mask = torch.ones(B, S, dtype=torch.bool)
         active_mask[:, : S // 2] = False
-    with pytest.warns(UserWarning, match="no final logit softcap"):
+    with pytest.warns(UserWarning, match="no final logit softcap or padded-vocabulary mask"):
         got = _fused_lm_head_logprob_apply(
             backend,
             hidden,
@@ -152,4 +175,22 @@ def test_triton_backends_fall_back_to_torch_with_softcap(tp_group, backend):
     expected, _ = _reference(hidden, weight, target, 3.0, 0.7)
     if active_mask is not None:
         expected = expected.masked_fill(~active_mask, 0.0)
+    torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("backend", ["triton", "triton_block_sparse"])
+def test_triton_backends_fall_back_to_torch_with_vocab_mask(tp_group, backend):
+    """Neither Triton kernel masks a padded vocabulary either: a model whose output layer does (Inkling2) without a
+    softcap still takes the torch path."""
+    from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
+        _fused_lm_head_logprob_apply,
+    )
+
+    hidden, weight, target = _inputs(seed=2)
+    target = target % (V - 3)
+    with pytest.warns(UserWarning, match="padded-vocabulary mask"):
+        got = _fused_lm_head_logprob_apply(
+            backend, hidden, weight, target, 0, V, S, tp_group, True, None, valid_vocab_width=V - 3
+        )
+    expected, _ = _reference(hidden, weight, target, None, 1.0, V - 3)
     torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)

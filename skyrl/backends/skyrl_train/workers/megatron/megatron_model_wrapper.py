@@ -229,6 +229,8 @@ class MegatronModelWrapper:
         # The fused path computes log-probs from the hidden states and the head weight, bypassing
         # the output layer's forward, so it applies the model's final logit softcap (Beam) itself.
         self._logit_softcap = getattr(config, "final_logit_softcapping", None) or None
+        # Likewise the padded-vocabulary mask of an output layer that applies one (Inkling2: ids >= unpadded_vocab_size).
+        self._unpadded_vocab_size = getattr(config, "unpadded_vocab_size", None)
         # megatron-core's mlp_chunks_for_training splits the sequence with Tensor.chunk(n), which yields fewer
         # than n pieces unless n divides the length. Each MoE call is a set of expert-parallel collectives, so
         # a per-rank piece count hangs the EP group. Pad the unpacked length (remove_left_padding and the replay
@@ -274,6 +276,15 @@ class MegatronModelWrapper:
         # scaling, and any explicit loss_scale configuration).
         if actor_optimizer is not None:
             config.grad_scale_func = actor_optimizer.scale_loss
+
+    def _valid_vocab_width(self, lm_head_weight) -> Optional[int]:
+        """Real-vocabulary columns of this TP rank's LM-head shard for the fused log-prob path, or None when the
+        model's output layer masks no padded vocabulary (see ``_unpadded_vocab_size``)."""
+        if self._unpadded_vocab_size is None or lm_head_weight is None:
+            return None
+        return unpadded_vocab_shard_width(
+            self._unpadded_vocab_size, int(lm_head_weight.shape[0]), mpu.get_tensor_model_parallel_rank()
+        )
 
     def _model_attention_mask(self, attention_mask):
         if self._implicit_causal_mask_only:
@@ -473,6 +484,7 @@ class MegatronModelWrapper:
                     temperature=temperature,
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
+                    valid_vocab_width=self._valid_vocab_width(lm_head_weight),
                 )
             elif fused_lm_head:
                 token_logprobs = from_parallel_hidden_to_logprobs(
@@ -488,6 +500,7 @@ class MegatronModelWrapper:
                     temperature=temperature,
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
+                    valid_vocab_width=self._valid_vocab_width(lm_head_weight),
                 )
             elif packed_seq_params is not None and packed_targets is not None:
                 token_logprobs = from_parallel_logits_to_logprobs_packed_sequences(
@@ -885,6 +898,7 @@ class MegatronModelWrapper:
                     temperature=temperature,
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
+                    valid_vocab_width=self._valid_vocab_width(lm_head_weight),
                     active_mask=sparse_active_mask,
                     return_entropy=compute_fused_entropy,
                     entropy_requires_grad=compute_fused_entropy and loss_config.use_entropy_loss,
@@ -907,6 +921,7 @@ class MegatronModelWrapper:
                     temperature=temperature,
                     fused_backend=self._fused_lm_head_backend,
                     softcap=self._logit_softcap,
+                    valid_vocab_width=self._valid_vocab_width(lm_head_weight),
                     active_mask=sparse_active_mask,
                     return_entropy=compute_fused_entropy,
                     entropy_requires_grad=compute_fused_entropy and loss_config.use_entropy_loss,

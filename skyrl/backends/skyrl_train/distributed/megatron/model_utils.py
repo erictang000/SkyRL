@@ -275,19 +275,33 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
         return grad_input, None, None, None, None, None, None
 
 
+# Logit of a masked (padded) vocabulary column: finite, as in the models' own output layers, because
+# entropy terms compute p * log p (NaN for p = 0, log p = -inf).
+MASKED_VOCAB_LOGIT = -1e30
+
+
 def _capped_chunk_logits(
-    logits: torch.Tensor, softcap: Optional[float], temperature: float
+    logits: torch.Tensor,
+    softcap: Optional[float],
+    temperature: float,
+    valid_vocab_width: Optional[int] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Apply a final logit softcap, then the temperature, to fp32 chunk logits.
 
     Returns ``(softcap * tanh(z / softcap) / temperature, tanh(z / softcap))``; backward needs the
     tanh (``d/dz = (1 - tanh²) / temperature``). Without a softcap the callers fold the
-    temperature into the weight, and this returns ``(logits, None)``.
+    temperature into the weight, and this returns ``(logits, None)``. Columns from
+    ``valid_vocab_width`` on (this shard's padded vocabulary, e.g. Inkling2's ids
+    ``>= unpadded_vocab_size``) are set to :data:`MASKED_VOCAB_LOGIT`, so they get no probability and,
+    in backward, no gradient.
     """
-    if softcap is None:
-        return logits, None
-    tanh = torch.tanh(logits / softcap)
-    return tanh * (softcap / temperature), tanh
+    tanh = None
+    if softcap is not None:
+        tanh = torch.tanh(logits / softcap)
+        logits = tanh * (softcap / temperature)
+    if valid_vocab_width is not None and valid_vocab_width < logits.shape[-1]:
+        logits[..., valid_vocab_width:] = MASKED_VOCAB_LOGIT
+    return logits, tanh
 
 
 class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
@@ -318,6 +332,8 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         softcap: final logit softcap (``softcap * tanh(logits / softcap)``, e.g. Beam), or None.
         temperature: applied after the softcap; only used with a softcap (otherwise the caller
             folds it into ``weight``).
+        valid_vocab_width: leading columns of this rank's shard that are real vocabulary; the
+            rest (padding the output layer masks, e.g. Inkling2's) get no probability. None: all.
     """
 
     @staticmethod
@@ -335,6 +351,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
         entropy_requires_grad: bool = False,
         softcap: Optional[float] = None,
         temperature: float = 1.0,
+        valid_vocab_width: Optional[int] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if entropy_requires_grad and not compute_entropy:
             raise ValueError("entropy_requires_grad=True requires compute_entropy=True")
@@ -361,7 +378,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             logits = torch.matmul(hidden[:, chunk_start:chunk_end, :].to(weight.dtype), weight.t()).to(
                 dtype=torch.float32
             )
-            logits, _ = _capped_chunk_logits(logits, softcap, temperature)
+            logits, _ = _capped_chunk_logits(logits, softcap, temperature, valid_vocab_width)
 
             distributed_log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
             if compute_entropy:
@@ -395,6 +412,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
             ctx.entropy_requires_grad = entropy_requires_grad
             ctx.softcap = softcap
             ctx.temperature = temperature
+            ctx.valid_vocab_width = valid_vocab_width
 
         if not compute_entropy:
             return log_probs
@@ -442,7 +460,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
 
             h_chunk = hidden[:, chunk_start:chunk_end, :]
             logits = torch.matmul(h_chunk.to(weight.dtype), weight.t()).to(dtype=torch.float32)
-            logits, tanh = _capped_chunk_logits(logits, ctx.softcap, ctx.temperature)
+            logits, tanh = _capped_chunk_logits(logits, ctx.softcap, ctx.temperature, ctx.valid_vocab_width)
             distributed_log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
             if ctx.entropy_requires_grad:
                 softmax_output = distributed_log_probs.exp()
@@ -501,7 +519,7 @@ class FusedLinearChunkedDistributedLogprob(torch.autograd.Function):
                 grad_weight.add_(torch.matmul(grad_logits_2d.t(), h_2d.to(dtype=grad_logits.dtype)).to(torch.float32))
 
         grad_weight_out = grad_weight.to(weight.dtype) if compute_weight_grad else None
-        grads = (grad_hidden, grad_weight_out, None, None, None, None, None, None, None, None, None, None)
+        grads = (grad_hidden, grad_weight_out, None, None, None, None, None, None, None, None, None, None, None)
         return grads[: len(ctx.needs_input_grad)]
 
 
@@ -520,6 +538,7 @@ def _fused_lm_head_logprob_apply(
     entropy_requires_grad: bool = False,
     softcap: Optional[float] = None,
     temperature: float = 1.0,
+    valid_vocab_width: Optional[int] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Dispatch the fused LM-head token-logprob to the requested backend.
 
@@ -527,15 +546,16 @@ def _fused_lm_head_logprob_apply(
     backends use ``FusedLinearLogprobTriton`` when CUDA + triton are available
     and otherwise warn and fall back to torch. Both return TP-combined ``[B, S]``
     log-probs and, when requested, entropy. Only the torch backend applies a final
-    logit ``softcap`` (and then ``temperature``); with a softcap, both Triton
-    backends fall back to it.
+    logit ``softcap`` (and then ``temperature``) and masks a padded vocabulary
+    (``valid_vocab_width``); with either, both Triton backends fall back to it.
     """
     if entropy_requires_grad and not compute_entropy:
         raise ValueError("entropy_requires_grad=True requires compute_entropy=True")
     triton_backends = (FusedLmHeadBackend.TRITON, FusedLmHeadBackend.TRITON_BLOCK_SPARSE)
-    if backend in triton_backends and softcap is not None:
+    if backend in triton_backends and (softcap is not None or valid_vocab_width is not None):
         warnings.warn(
-            f"fused_lm_head_logprob_backend={backend!r} has no final logit softcap; using the PyTorch backend.",
+            f"fused_lm_head_logprob_backend={backend!r} has no final logit softcap or padded-vocabulary mask; "
+            "using the PyTorch backend.",
             stacklevel=2,
         )
         backend = FusedLmHeadBackend.TORCH
@@ -582,6 +602,7 @@ def _fused_lm_head_logprob_apply(
         entropy_requires_grad,
         softcap,
         temperature,
+        valid_vocab_width,
     )
     if compute_entropy:
         logprobs, entropy = result
@@ -839,6 +860,7 @@ def from_parallel_hidden_to_logprobs(
     return_entropy: bool = False,
     entropy_requires_grad: bool = False,
     softcap: Optional[float] = None,
+    valid_vocab_width: Optional[int] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fused-LM-head variant of :func:`from_parallel_logits_to_logprobs`.
 
@@ -853,8 +875,10 @@ def from_parallel_hidden_to_logprobs(
     ``grad_hidden`` and ``grad_weight`` exactly, so the op itself stays
     temperature-agnostic. With a final logit ``softcap`` (the output layer's
     ``softcap * tanh(logits / softcap)``) the temperature has to follow the cap,
-    so the op applies both itself. ``return_entropy`` reuses the same projection; set
-    ``entropy_requires_grad`` when entropy contributes to the RL loss.
+    so the op applies both itself. ``valid_vocab_width``: leading columns of this rank's
+    shard that are real vocabulary (the output layer masks the rest); None keeps all.
+    ``return_entropy`` reuses the same projection; set ``entropy_requires_grad`` when
+    entropy contributes to the RL loss.
     """
     if entropy_requires_grad and not return_entropy:
         raise ValueError("entropy_requires_grad=True requires return_entropy=True")
@@ -896,6 +920,7 @@ def from_parallel_hidden_to_logprobs(
         entropy_requires_grad,
         softcap=softcap,
         temperature=temperature,
+        valid_vocab_width=valid_vocab_width,
     )
     if return_entropy:
         logprobs, entropy = result
@@ -980,6 +1005,7 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
     return_entropy: bool = False,
     entropy_requires_grad: bool = False,
     softcap: Optional[float] = None,
+    valid_vocab_width: Optional[int] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fused-LM-head variant of
     :func:`from_parallel_logits_to_logprobs_packed_sequences`.
@@ -987,7 +1013,7 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
     Identical packed-sequence / CP / scatter-back logic, but the output
     projection is fused into the chunked logprob op (``hidden`` [1, T//CP, H] +
     ``lm_head_weight`` [V//TP, H] instead of logits [1, T//CP, V//TP]).
-    ``temperature`` and ``softcap`` are applied as in
+    ``temperature``, ``softcap`` and ``valid_vocab_width`` are applied as in
     ``from_parallel_hidden_to_logprobs``. Optional entropy uses the same packed
     CP gather and scatter-back layout as log-probs.
     """
@@ -1052,6 +1078,7 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
         entropy_requires_grad,
         softcap=softcap,
         temperature=temperature,
+        valid_vocab_width=valid_vocab_width,
     )
     if return_entropy:
         probs, entropy_probs = result

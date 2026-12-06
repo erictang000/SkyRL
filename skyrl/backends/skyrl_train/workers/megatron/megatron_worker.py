@@ -473,12 +473,20 @@ class MegatronWorker:
         for k, v in transformer_config_kwargs.items():
             setattr(provider, k, v)
 
-        # The fused LM-head log-prob path multiplies the decoder output by the LM-head weight
-        # itself, so a soft-capping output layer (Gemma2, Inkling2) never runs there.
-        if getattr(self.cfg, "fused_lm_head_logprob", False) and getattr(provider, "final_logit_softcapping", None):
+        # The fused LM-head log-prob path multiplies the decoder output by the LM-head weight itself, so a
+        # soft-capping / vocabulary-masking output layer (Beam, Inkling2) never runs there: the policy loss applies
+        # the provider's final_logit_softcapping and unpadded_vocab_size (MegatronModelWrapper), but the
+        # sample-support replay scores do not.
+        if (
+            getattr(self.cfg, "fused_lm_head_logprob", False)
+            and (getattr(provider, "final_logit_softcapping", None) or getattr(provider, "unpadded_vocab_size", None))
+            and self.cfg.algorithm.enable_sample_support_replay
+        ):
             raise ValueError(
-                "trainer.fused_lm_head_logprob is not supported for models with final logit soft-capping "
-                f"(final_logit_softcapping={provider.final_logit_softcapping})."
+                "trainer.fused_lm_head_logprob with enable_sample_support_replay is not supported for models with "
+                "final logit soft-capping or a masked padded vocabulary "
+                f"(final_logit_softcapping={getattr(provider, 'final_logit_softcapping', None)}, "
+                f"unpadded_vocab_size={getattr(provider, 'unpadded_vocab_size', None)})."
             )
 
         # megatron-core rejects mHC (hyper-connection) models under full activation recompute:
