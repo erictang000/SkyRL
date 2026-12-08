@@ -20,6 +20,15 @@ set -x
 #   - The PLE n-gram table is frozen: never trained, never weight-synced (vLLM keeps it across sleep).
 #     Full FT trains (and syncs) everything else, including the PLE projections/norms/conv and the
 #     hyper-connections; the QSA indexer weights stay frozen.
+#
+# Tool calling (multi-turn / agentic envs that use vLLM's OpenAI server): Qwen4 emits Qwen3-Coder-style XML
+# tool calls (<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>),
+# which the pinned vLLM parses with `qwen3_coder` (or `qwen3_xml`); it has no `qwen4` parser, and `hermes`
+# (JSON tool calls) finds none. Add:
+#   generator.inference_engine.engine_init_kwargs.enable_auto_tool_choice=true
+#   generator.inference_engine.engine_init_kwargs.tool_call_parser=qwen3_coder
+# skycap's token mode needs a Qwen4 renderer in the `renderers` library, which it does not have yet; its
+# qwen3.8 renderer is no stand-in (different system prompt and tool preamble).
 
 MODEL_PATH="${MODEL_PATH:-Qwen/Qwen4-35B-A3B}"
 DATA_DIR="${DATA_DIR:-$HOME/data/gsm8k}"
