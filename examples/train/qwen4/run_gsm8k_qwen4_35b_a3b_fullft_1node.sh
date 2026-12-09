@@ -21,10 +21,19 @@ set -x
 #     Full FT trains (and syncs) everything else, including the PLE projections/norms/conv and the
 #     hyper-connections; the QSA indexer weights stay frozen.
 #
-# Tool calling (multi-turn / agentic envs that use vLLM's OpenAI server): Qwen4 emits Qwen3-Coder-style XML
-# tool calls (<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>),
-# which the pinned vLLM parses with `qwen3_coder` (or `qwen3_xml`); it has no `qwen4` parser, and `hermes`
-# (JSON tool calls) finds none. Add:
+# Tool calling through vLLM's OpenAI chat endpoint (e.g. agent harnesses sending `tools`). SkyRL's own
+# multi-turn generator needs none of this: it renders with Qwen4's tokenizer directly and its envs parse
+# their own tags. Two settings:
+#   - A chat template. Qwen4's tokenizer renders in Python (encoding_qwen4.py) and ships no Jinja
+#     template, and vLLM rejects a request with `tools` (ChatTemplateResolutionError) unless it finds
+#     one. Point it at the model's tokenizer-compat/chat_template.jinja (a local path): vLLM only
+#     resolves it, and Qwen4's apply_chat_template ignores it and renders with its own encoder (checked:
+#     token-identical to the encoder, tools and tool results included).
+#   - A tool-call parser. Qwen4 emits Qwen3-Coder-style XML tool calls
+#     (<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>), which
+#     the pinned vLLM parses with `qwen3_coder` (or `qwen3_xml`); it has no `qwen4` parser, and `hermes`
+#     (JSON tool calls) finds none.
+#   generator.inference_engine.engine_init_kwargs.chat_template=/local/Qwen4-35B-A3B/tokenizer-compat/chat_template.jinja
 #   generator.inference_engine.engine_init_kwargs.enable_auto_tool_choice=true
 #   generator.inference_engine.engine_init_kwargs.tool_call_parser=qwen3_coder
 # skycap's token mode needs a Qwen4 renderer in the `renderers` library, which it does not have yet; its
